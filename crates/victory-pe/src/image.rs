@@ -191,7 +191,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -395,6 +395,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -427,7 +428,15 @@ fn parse_tls(
             if index == MAX_TLS_CALLBACKS {
                 return Err(PeError::Malformed("too many TLS callbacks".into()));
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            let rva = va_to_rva(va, image_base)?;
+            // The callback is later called through `image_base + rva`; an RVA
+            // outside the mapped image would jump into unmapped memory.
+            if rva >= size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "TLS callback VA 0x{va:x} is outside the image"
+                )));
+            }
+            callback_rvas.push(rva);
         }
     }
     Ok(Some(TlsInfo {
@@ -633,6 +642,22 @@ mod tests {
             ImageInfo::parse(&data),
             Err(PeError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn tls_callbacks_reject_an_rva_outside_the_image() {
+        // `synthetic_tls_image` sets SizeOfImage to 0x2000. A callback at or
+        // past that RVA resolves to `image_base + rva`, outside the mapped
+        // image, so the loader would jump into unmapped memory.
+        for rva in [0x2000u64, 0xFFFF_F000] {
+            let mut bytes = (0x1_8000_0000u64 + rva).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            let data = synthetic_tls_image(&bytes);
+            assert!(
+                matches!(ImageInfo::parse(&data), Err(PeError::Malformed(_))),
+                "callback RVA {rva:#x} at or past SizeOfImage must be rejected"
+            );
+        }
     }
 
     #[test]
